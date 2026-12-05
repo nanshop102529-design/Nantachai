@@ -1,0 +1,363 @@
+if getgenv().TwoK then pcall(getgenv().TwoK.Stop) end
+local Hub = { Running = true, Flags = {}, Conns = {}, Cool = {}, Battle = { active = false } }
+getgenv().TwoK = Hub
+
+local UI = loadstring(game:HttpGet("https://ai.zeinstore.xyz/prism.luau"))()
+Hub.UI = UI
+UI:SetTitle("2K | Anime Pixel Legends")
+
+local RS = game:GetService("ReplicatedStorage")
+local Players = game:GetService("Players")
+local TS = game:GetService("TeleportService")
+local Http = game:GetService("HttpService")
+local LP = Players.LocalPlayer
+local Rem = RS:WaitForChild("Remotes")
+local Story = require(RS.Shared.Story)
+local RaidM = require(RS.Shared.Raid)
+local ElemM = require(RS.Shared.ElemRush)
+local RushM = require(RS.Shared.BossRush)
+
+local FILE = "2k_apl_config.json"
+
+function Hub.Status(txt) pcall(function() UI:SetStatus(tostring(txt)) end) end
+
+local function invoke(name, ...)
+	local args = table.pack(...)
+	local rf = Rem:FindFirstChild(name)
+	if not rf then return nil end
+	local ok, res = pcall(function() return rf:InvokeServer(table.unpack(args, 1, args.n)) end)
+	if ok then return res end
+	return nil
+end
+
+local function fire(name, ...)
+	local args = table.pack(...)
+	local re = Rem:FindFirstChild(name)
+	if not re then return end
+	pcall(function() re:FireServer(table.unpack(args, 1, args.n)) end)
+end
+
+local function probe(name, shapes)
+	for _, s in ipairs(shapes) do
+		local res = invoke(name, table.unpack(s, 1, #s))
+		if type(res) == "table" and res.ok then return res, s end
+		task.wait(0.05)
+	end
+	return nil
+end
+
+function Hub.Ready(id, sec)
+	if os.clock() - (Hub.Cool[id] or 0) >= (sec or 5) then Hub.Cool[id] = os.clock() return true end
+	return false
+end
+
+function Hub.Loop(fn)
+	local th = task.spawn(function()
+		while Hub.Running do
+			pcall(fn)
+			task.wait(0.25)
+		end
+	end)
+	table.insert(Hub.Conns, { Disconnect = function() pcall(task.cancel, th) end })
+end
+
+-- battle state tracker (server pushes: state, {story={stage,wave,run,...}, state="fight"})
+table.insert(Hub.Conns, Rem.Battle.OnClientEvent:Connect(function(kind, snap)
+	if type(kind) ~= "string" or type(snap) ~= "table" then return end
+	if snap.state == "fight" or snap.state == "draft" or snap.state == "pick" then
+		Hub.Battle.active = true
+	else
+		Hub.Battle.active = false
+	end
+	if snap.story then Hub.Battle.story = snap.story end
+end))
+
+-- option lists (derived live from Shared modules)
+local function keysOf(t)
+	local out = {}
+	for k in pairs(t) do if type(k) == "string" then table.insert(out, k) end end
+	table.sort(out)
+	return out
+end
+local raidOpts = keysOf(RaidM.Bosses)
+local elemOpts = keysOf(ElemM.Bosses)
+local rushOpts = {}
+for _, r in ipairs(RushM.Rushes) do table.insert(rushOpts, tostring(r.id or r)) end
+if #rushOpts == 0 then rushOpts = { "one" } end
+local chapterOpts, chapterIndex = {}, {}
+for i = 1, 9 do
+	local c = Story.Chapters[i]
+	local nm = type(c) == "table" and (c.name or tostring(i)) or tostring(c or i)
+	table.insert(chapterOpts, nm)
+	chapterIndex[nm] = i
+end
+table.insert(chapterOpts, "ALL 1-9")
+local DIFFS = { "Normal", "Hard", "Nightmare" }
+
+-- default flags
+local defaults = {
+	Story = false, ChapterSweep = false, AllStages = false, Dungeon = false, Infinite = false,
+	Raid = false, Rush = false, Elem = false, WorldBoss = false, Dummy = false,
+	Speed = false, AutoNext = false, NoCost = false, Invincible = false,
+	EquipBest = false, SwapGear = false, UpHeroes = false, UpGear = false,
+	Summon = false, SkipSummon = false, ClaimAll = false, Daily = false,
+	AutoSave = false, DiffIndex = 1, Chapter = 1, RaidBoss = raidOpts[1], ElemBoss = elemOpts[1],
+	RushId = rushOpts[1], SpeedVal = 3,
+}
+for k, v in pairs(defaults) do if Hub.Flags[k] == nil then Hub.Flags[k] = v end end
+
+---------------------------------------------------------------- AUTOPLAY
+local Play = UI:Tab("AUTO PLAY")
+local S1 = Play:Section("DUNGEON & STORY")
+S1:Dropdown({ Name = "Difficulty", Options = DIFFS, Default = "Normal", Callback = function(v)
+	Hub.Flags.DiffIndex = table.find(DIFFS, v) or 1
+end })
+S1:Dropdown({ Name = "Chapter", Options = chapterOpts, Default = chapterOpts[1], Callback = function(v)
+	if v == "ALL 1-9" then Hub.Flags.ChapterSweep = true
+	else Hub.Flags.ChapterSweep = false Hub.Flags.Chapter = chapterIndex[v] or 1 end
+end })
+S1:Toggle({ Name = "Auto Story (chapter)", Desc = "Runs the chosen chapter, auto next stage", Default = false,
+	Callback = function(v) Hub.Flags.Story = v end })
+S1:Toggle({ Name = "Auto Play All Stages", Desc = "Sweeps every unlocked stage 1-65", Default = false,
+	Callback = function(v) Hub.Flags.AllStages = v end })
+S1:Toggle({ Name = "Auto Play Dungeon (all acts)", Desc = "Starts the dungeon run", Default = false,
+	Callback = function(v) Hub.Flags.Dungeon = v end })
+S1:Button({ Name = "Start 1 Dungeon Now", Callback = function()
+	local r = probe("Dungeon", { { "solo" }, { "create" } })
+	Hub.Status(r and "Dungeon started" or "Dungeon start rejected")
+end })
+
+local S2 = Play:Section("RUSH & BOSSES")
+S2:Toggle({ Name = "Auto Play Infinite", Desc = "Infinite waves", Default = false,
+	Callback = function(v) Hub.Flags.Infinite = v end })
+S2:Dropdown({ Name = "Raid Boss", Options = raidOpts, Default = raidOpts[1], Callback = function(v) Hub.Flags.RaidBoss = v end })
+S2:Toggle({ Name = "Auto Play Raids", Default = false, Callback = function(v) Hub.Flags.Raid = v end })
+S2:Dropdown({ Name = "Boss Rush", Options = rushOpts, Default = rushOpts[1], Callback = function(v) Hub.Flags.RushId = v end })
+S2:Toggle({ Name = "Auto Play Boss Rush", Default = false, Callback = function(v) Hub.Flags.Rush = v end })
+S2:Dropdown({ Name = "Elemental Boss", Options = elemOpts, Default = elemOpts[1], Callback = function(v) Hub.Flags.ElemBoss = v end })
+S2:Toggle({ Name = "Auto Play Elemental Rush", Default = false, Callback = function(v) Hub.Flags.Elem = v end })
+S2:Toggle({ Name = "Auto Play World Boss", Default = false, Callback = function(v) Hub.Flags.WorldBoss = v end })
+S2:Toggle({ Name = "Auto Play DPS Dummy", Desc = "60s dummy run", Default = false, Callback = function(v) Hub.Flags.Dummy = v end })
+
+---------------------------------------------------------------- SPEED & COMBAT
+local Cmb = UI:Tab("SPEED & COMBAT")
+local C1 = Cmb:Section("GAME SPEED")
+C1:Slider({ Name = "Wave Speed", Min = 1, Max = 3, Step = 1, Default = 3, Callback = function(v) Hub.Flags.SpeedVal = v end })
+C1:Toggle({ Name = "3x Wave Speed", Default = false, Callback = function(v) Hub.Flags.Speed = v end })
+C1:Toggle({ Name = "Auto Next Stage", Default = false, Callback = function(v) Hub.Flags.AutoNext = v end })
+local C2 = Cmb:Section("COMBAT")
+C2:Toggle({ Name = "Hero Attack No Cost", Desc = "Spams Special without client gating (server still validates)", Default = false,
+	Callback = function(v) Hub.Flags.NoCost = v end })
+C2:Toggle({ Name = "Hero Invincible", Desc = "Auto revive + health lock while in battle", Default = false,
+	Callback = function(v) Hub.Flags.Invincible = v end })
+C2:Button({ Name = "Force Auto Battle ON", Callback = function() fire("Setting", "auto", true) Hub.Status("auto = true") end })
+
+---------------------------------------------------------------- HERO & GEAR
+local Hero = UI:Tab("HERO & GEAR")
+local H1 = Hero:Section("TEAM & GEAR")
+H1:Toggle({ Name = "Auto Equip & Arrange Best Team", Default = false, Callback = function(v)
+	Hub.Flags.EquipBest = v
+	if v then probe("Gear", { { "equipbest" }, { "best" }, { "auto" } }) end
+end })
+H1:Toggle({ Name = "Auto Equip Best Gear on Heroes", Default = false, Callback = function(v) Hub.Flags.EquipBest = v end })
+H1:Toggle({ Name = "Auto Swap Best Gear to Current Team", Default = false, Callback = function(v) Hub.Flags.SwapGear = v end })
+H1:Toggle({ Name = "Auto Upgrade Team Heroes", Default = false, Callback = function(v) Hub.Flags.UpHeroes = v end })
+H1:Toggle({ Name = "Auto Upgrade Equipped Gear", Default = false, Callback = function(v) Hub.Flags.UpGear = v end })
+
+---------------------------------------------------------------- SUMMON & REWARDS
+local Sum = UI:Tab("SUMMON & REWARDS")
+local M1 = Sum:Section("SUMMON")
+M1:Toggle({ Name = "Auto Summon Hero", Desc = "10x pull loop", Default = false, Callback = function(v) Hub.Flags.Summon = v end })
+M1:Toggle({ Name = "Close Summon Animation Window", Default = false, Callback = function(v) Hub.Flags.SkipSummon = v end })
+local M2 = Sum:Section("REWARDS")
+M2:Toggle({ Name = "Auto Claim All Rewards", Default = false, Callback = function(v) Hub.Flags.ClaimAll = v end })
+M2:Toggle({ Name = "Auto Claim All Daily Missions", Default = false, Callback = function(v) Hub.Flags.Daily = v end })
+
+---------------------------------------------------------------- CONFIG
+function Hub.SaveCfg()
+	local data = {}
+	for k, v in pairs(Hub.Flags) do
+		if type(v) == "boolean" or type(v) == "number" or type(v) == "string" then data[k] = v end
+	end
+	if writefile then
+		local ok = pcall(writefile, FILE, Http:JSONEncode(data))
+		Hub.Status(ok and "Config saved" or "Save failed")
+	else
+		Hub.Status("No file access")
+	end
+end
+
+function Hub.LoadCfg()
+	if not (isfile and readfile and isfile(FILE)) then Hub.Status("No config file") return end
+	local ok, data = pcall(function() return Http:JSONDecode(readfile(FILE)) end)
+	if ok and type(data) == "table" then
+		for k, v in pairs(data) do if Hub.Flags[k] ~= nil then Hub.Flags[k] = v end end
+		Hub.Status("Config loaded (re-toggle switches)")
+	end
+end
+
+function Hub.Rejoin()
+	pcall(function() TS:TeleportToPlaceInstance(game.PlaceId, game.JobId, LP) end)
+end
+
+local CFG = UI:Tab("CONFIG")
+local G1 = CFG:Section("CONFIG")
+G1:Toggle({ Name = "Auto Save Config", Desc = "Every 30s", Default = false, Callback = function(v) Hub.Flags.AutoSave = v end })
+G1:Button({ Name = "Save Config", Callback = function() Hub.SaveCfg() end })
+G1:Button({ Name = "Load Config", Callback = function() Hub.LoadCfg() end })
+G1:Button({ Name = "Auto Rejoin Server", Callback = function() Hub.Rejoin() end })
+G1:Button({ Name = "Stop Script", Callback = function() pcall(Hub.Stop) end })
+
+---------------------------------------------------------------- LOOPS
+-- STORY / ALL STAGES
+local storyPtr = 1
+local prevBattle = false
+Hub.Loop(function()
+	if not (Hub.Flags.Story or Hub.Flags.AllStages) then prevBattle = Hub.Battle.active return end
+	if prevBattle and not Hub.Battle.active then
+		prevBattle = false
+		if Hub.Flags.Story and Hub.Flags.ChapterSweep then storyPtr = storyPtr % 9 + 1 end
+		task.wait(0.8)
+	end
+	prevBattle = Hub.Battle.active
+	if Hub.Battle.active then return end
+	if not Hub.Ready("story", 5) then return end
+	fire("Setting", "auto", true)
+	fire("Setting", "storyAuto", true)
+	local diff = Hub.Flags.DiffIndex or 1
+	if Hub.Flags.AllStages then
+		Hub.StagePtr = ((Hub.StagePtr or 1) - 1) % Story.Count + 1
+		local res = invoke("Story", "run", Hub.StagePtr, diff)
+		Hub.Status("All Stages -> stage " .. Hub.StagePtr)
+		if type(res) == "table" and res.ok ~= false then Hub.StagePtr = Hub.StagePtr % Story.Count + 1 end
+	else
+		if not Hub.Flags.ChapterSweep then storyPtr = Hub.Flags.Chapter or 1 end
+		local res = invoke("Story", "run", (storyPtr - 1) * Story.PerChapter + 1, diff)
+		if type(res) == "table" and res.ok == false then Hub.Status("Story: " .. tostring(res.msg)) end
+	end
+end)
+
+-- DUNGEON
+Hub.Loop(function()
+	if not Hub.Flags.Dungeon or Hub.Battle.active or not Hub.Ready("dungeon", 12) then return end
+	local r = probe("Dungeon", { { "solo" }, { "create" } })
+	if r then Hub.Status("Dungeon started") end
+end)
+
+-- INFINITE
+Hub.Loop(function()
+	if not Hub.Flags.Infinite or not Hub.Ready("inf", 8) then return end
+	fire("World", "fight", true)
+end)
+
+-- RAIDS
+Hub.Loop(function()
+	if not Hub.Flags.Raid or Hub.Battle.active or not Hub.Ready("raid", 12) then return end
+	fire("Setting", "raidAuto", true)
+	local boss = Hub.Flags.RaidBoss or raidOpts[1]
+	local diff = Hub.Flags.DiffIndex or 1
+	local r = probe("Raid", { { "start", boss, diff }, { "start", boss }, { "go", boss } })
+	if r then Hub.Status("Raid: " .. tostring(boss)) end
+end)
+
+-- BOSS RUSH
+Hub.Loop(function()
+	if not Hub.Flags.Rush or Hub.Battle.active or not Hub.Ready("rush", 15) then return end
+	fire("Setting", "opt", { "rushAuto", true })
+	local r = probe("Rush", { { "start", Hub.Flags.RushId }, { "start" } })
+	if r then Hub.Status("Boss Rush started") end
+end)
+
+-- ELEMENTAL RUSH
+Hub.Loop(function()
+	if not Hub.Flags.Elem or Hub.Battle.active or not Hub.Ready("elem", 12) then return end
+	local boss = Hub.Flags.ElemBoss or elemOpts[1]
+	local r = probe("Elem", { { "start", boss, 1 }, { "go", boss, 1 } })
+	if r then Hub.Status("Elem Rush: " .. tostring(boss)) end
+end)
+
+-- WORLD BOSS
+Hub.Loop(function()
+	if not Hub.Flags.WorldBoss or not Hub.Ready("wb", 10) then return end
+	local r = probe("WorldBoss", { { "start" }, { "fight" }, { "attack" } })
+	if r then Hub.Status("World Boss engaged") end
+end)
+
+-- DPS DUMMY
+Hub.Loop(function()
+	if not Hub.Flags.Dummy or Hub.Battle.active or not Hub.Ready("dummy", 12) then return end
+	local r = probe("Dummy", { { "start", 60 }, { 60, 60 }, { 60 } })
+	if r then Hub.Status("Dummy run started") end
+end)
+
+-- SPEED / COMBAT
+Hub.Loop(function()
+	if Hub.Flags.Speed and Hub.Ready("speed", 6) then
+		fire("Setting", "speed", Hub.Flags.SpeedVal or 3)
+	end
+	if Hub.Flags.AutoNext and Hub.Ready("next", 6) then fire("Setting", "storyAuto", true) end
+	if Hub.Flags.NoCost and Hub.Battle.active and Hub.Ready("nocost", 0.9) then fire("Special") end
+	if Hub.Flags.Invincible and Hub.Battle.active then
+		local ch = LP.Character
+		local hum = ch and ch:FindFirstChildOfClass("Humanoid")
+		if hum then
+			if hum.Health <= 0 and Hub.Ready("rev", 3) then invoke("Revive") end
+			if hum.Health < hum.MaxHealth * 0.35 then pcall(function() hum.Health = hum.MaxHealth end) end
+		end
+	end
+end)
+
+-- HERO & GEAR
+Hub.Loop(function()
+	if Hub.Flags.EquipBest and Hub.Ready("gear", 15) then
+		local r = probe("Gear", { { "equipbest" }, { "best" }, { "auto" }, { "equipall" } })
+		Hub.Status(r and "Gear: equip best OK" or "Gear: no valid action found")
+	end
+	if Hub.Flags.SwapGear and Hub.Ready("swap", 20) then
+		probe("Gear", { { "swap" }, { "swapbest" }, { "equipbest" } })
+	end
+	if Hub.Flags.UpHeroes and Hub.Ready("lvl", 18) then
+		probe("Level", { { "auto" }, { "max" }, { "up", "all" }, { "all" } })
+	end
+	if Hub.Flags.UpGear and Hub.Ready("gu", 18) then
+		probe("Gear", { { "upgrade" }, { "up" }, { "upgradeall" } })
+	end
+end)
+
+-- SUMMON & CLAIM
+Hub.Loop(function()
+	if Hub.Flags.Summon and Hub.Ready("summon", 4) then
+		probe("Roll", { { 10 }, { "10" }, { 1 }, { "1" } })
+	end
+	if Hub.Flags.SkipSummon and Hub.Ready("skip", 4) then fire("Setting", "opt", { "skipSummon", true }) end
+	if Hub.Flags.ClaimAll and Hub.Ready("claim", 15) then
+		probe("Claim", { { "all" }, { "daily" }, { "claim" } })
+	end
+	if Hub.Flags.Daily and Hub.Ready("daily", 20) then
+		probe("Claim", { { "missions" }, { "quests" }, { "quest" }, { "daily" } })
+	end
+end)
+
+-- AUTOSAVE
+Hub.Loop(function()
+	if Hub.Flags.AutoSave and Hub.Ready("save", 30) then Hub.SaveCfg() end
+end)
+
+-- ANTI AFK
+table.insert(Hub.Conns, LP.Idled:Connect(function()
+	local vu = game:GetService("VirtualUser")
+	pcall(function()
+		vu:CaptureController()
+		vu:ClickButton2(Vector2.new())
+	end)
+end))
+
+function Hub.Stop()
+	Hub.Running = false
+	for _, c in ipairs(Hub.Conns) do pcall(function() c:Disconnect() end) end
+	pcall(function() UI:Destroy() end)
+end
+
+UI:AddSettingsTab()
+UI:Toggle(true)
+UI:SetStatus("ready")
